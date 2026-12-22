@@ -1,0 +1,9 @@
+{
+  "plugin.name": "RESTful Tool",
+  "plugin.description": "Locate Spring MVC Controller endpoint definitions in the current workspace.",
+  "picker.endpoints.title": "Controller Endpoints",
+  "command.refresh": "Refresh Controller Endpoint Index",
+  "button.endpoints": "Locate Controller Endpoint",
+  "menu.endpoints": "Locate Controller Endpoint",
+  "menu.refresh": "Refresh Controller Endpoint Index"
+}

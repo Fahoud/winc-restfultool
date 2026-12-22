@@ -1,0 +1,9 @@
+{
+  "plugin.name": "RESTful 工具",
+  "plugin.description": "快速定位当前工作区中的 Spring MVC Controller 接口定义。",
+  "picker.endpoints.title": "Controller 接口",
+  "command.refresh": "刷新 Controller 接口索引",
+  "button.endpoints": "定位 Controller 接口",
+  "menu.endpoints": "定位 Controller 接口",
+  "menu.refresh": "刷新 Controller 接口索引"
+}

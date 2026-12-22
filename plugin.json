@@ -1,0 +1,88 @@
+{
+  "$schema": "https://winc.si/schema/plugin.schema.json",
+  "manifestVersion": 1,
+  "type": "declarative",
+  "id": "local.restful-tool",
+  "name": "%plugin.name%",
+  "description": "%plugin.description%",
+  "version": "0.2.0",
+  "winc": ">=0.3.1030",
+  "license": "MIT",
+  "platforms": ["windows"],
+  "permissions": [
+    {
+      "kind": "process",
+      "command": "${plugin:dir}/bin/windows/restful-tool.exe"
+    }
+  ],
+  "contributes": {
+    "pickerProviders": [
+      {
+        "id": "endpoints",
+        "title": "%picker.endpoints.title%",
+        "trigger": "?",
+        "mode": "query",
+        "command": {
+          "command": "${plugin:dir}/bin/windows/restful-tool.exe",
+          "args": ["--mode", "provider", "${project:root}", "${picker:query}"],
+          "cwd": "${project:root}",
+          "shell": false,
+          "platforms": ["windows"]
+        },
+        "accept": {
+          "command": "${plugin:dir}/bin/windows/restful-tool.exe",
+          "args": ["--mode", "locate", "${project:root}", "${picker:value}"],
+          "cwd": "${project:root}",
+          "shell": false,
+          "platforms": ["windows"]
+        }
+      }
+    ],
+    "commands": [
+      {
+        "id": "refresh",
+        "title": "%command.refresh%",
+        "command": "${plugin:dir}/bin/windows/restful-tool.exe",
+        "args": ["--mode", "refresh", "${project:root}"],
+        "cwd": "${project:root}",
+        "shell": false,
+        "in": "background",
+        "output": {
+          "to": "notify"
+        }
+      }
+    ],
+    "buttons": [
+      {
+        "command": "picker:local.restful-tool.endpoints",
+        "where": "toolbar",
+        "title": "%button.endpoints%",
+        "icon": "icons/request.svg",
+        "when": {
+          "languages": ["java"]
+        }
+      }
+    ],
+    "menus": [
+      {
+        "command": "picker:local.restful-tool.endpoints",
+        "where": ["project"],
+        "title": "%menu.endpoints%",
+        "icon": "winc:list"
+      },
+      {
+        "command": "local.restful-tool.refresh",
+        "where": ["project"],
+        "title": "%menu.refresh%",
+        "icon": "winc:refresh"
+      }
+    ],
+    "keybindings": [
+      {
+        "key": "ctrl+alt+/",
+        "command": "picker:local.restful-tool.endpoints",
+        "platforms": ["windows"]
+      }
+    ]
+  }
+}
