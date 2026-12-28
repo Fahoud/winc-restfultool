@@ -19,7 +19,7 @@
 ## 运行要求
 
 - Windows（第一版暂不支持 macOS 与 Linux）。
-- 需要包含 `contributes.pickerProviders` 扩展点的 Winc；本仓库开发版本要求 `>= 0.3.1030`。
+- 需要包含 `contributes.pickerProviders` 扩展点的 Winc `>= 0.4.0`。
 - 插件只启动随插件分发的 `bin/windows/restful-tool.exe`，不需要用户机器安装 JDK、Python、PowerShell 等运行时。
 
 ## 使用
@@ -50,28 +50,24 @@
 
 ## 开发
 
-- 扫描器源码：`scanner/main.go`、`scanner/scanner.go`、`scanner/go.mod`。
-- 构建 Windows 可执行文件（Go 1.21+）：
+- 扫描器源码（位于仓库根目录）：`scanner/main.go`、`scanner/scanner.go`、`scanner/go.mod`。
+- 在仓库根目录构建 Windows 可执行文件（Go 1.21+）：
 
   ```powershell
   cd scanner
   $env:CGO_ENABLED = "0"
-  go build -trimpath -ldflags "-s -w" -o ../bin/windows/restful-tool.exe .
+  go build -trimpath -ldflags "-s -w" -o ../plugins/restful-tool/bin/windows/restful-tool.exe .
   ```
 
 - 扫描器命令行模式：
   - `restful-tool.exe --mode provider <工作区> [查询]`：输出 `value<TAB>label<TAB>detail` 候选行
   - `restful-tool.exe --mode locate <工作区> <相对路径:行号>`：在 Winc 中打开对应接口
   - `restful-tool.exe --mode refresh <工作区>`：重建缓存索引
-- 在 Winc 中打开 **设置 → 插件 → 添加插件 → 加载开发插件**，选择本目录。
-- 使用支持 `pickerProviders` 的 Winc 构建运行 `winc plugin check .` 校验清单。
+- 在 Winc 中打开 **设置 → 插件 → 添加插件 → 加载开发插件**，选择仓库中的 `plugins/restful-tool` 目录。
+- 在仓库根目录使用支持 `pickerProviders` 的 Winc 构建运行 `winc plugin check plugins/restful-tool` 校验清单。
 
 ## 限制
 
 - 第一版仅支持 Java Spring MVC Controller。
 - 映射路径中的常量引用和字符串拼接暂不静态解析；这些条目会标记为未解析，且不参与路径模糊搜索。
 - 缓存写入当前工作区的 `.winc/restful-tool/index.json`；如果项目不需要版本控制该目录，请将 `.winc/` 加入项目 `.gitignore`。
-
-发布到 Winc Registry 前，请把占位标识 `local.restful-tool` 换成自己的命名空间，并在 `LICENSE` 中补充作者信息。
-
-> AI生成

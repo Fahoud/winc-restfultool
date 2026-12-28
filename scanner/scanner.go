@@ -381,7 +381,25 @@ func extractAnnotations(code, mask string, start, end int, starts []int) []javaA
 }
 
 func prefixStart(mask string, depths []int, idx int) int {
+	parenAt := make([]int, idx)
+	paren := 0
+	for i := 0; i < idx && i < len(mask); i++ {
+		parenAt[i] = paren
+		switch mask[i] {
+		case '(':
+			paren++
+		case ')':
+			if paren > 0 {
+				paren--
+			}
+		}
+	}
 	for i := idx - 1; i >= 0; i-- {
+		// Ignore tokens inside parentheses (e.g. annotation arguments like
+		// @RequestMapping({ "/a" }) whose closing brace is at depth 0 again).
+		if i < len(parenAt) && parenAt[i] != 0 {
+			continue
+		}
 		if mask[i] == ';' && depths[i] == 0 {
 			return i + 1
 		}

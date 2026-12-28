@@ -2,12 +2,13 @@
   "$schema": "https://winc.si/schema/plugin.schema.json",
   "manifestVersion": 1,
   "type": "declarative",
-  "id": "local.restful-tool",
+  "id": "fahoud.restful-tool",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
   "version": "0.2.0",
-  "winc": ">=0.3.1030",
+  "winc": ">=0.4.0",
   "license": "MIT",
+  "categories": ["tools"],
   "platforms": ["windows"],
   "permissions": [
     {
@@ -54,7 +55,7 @@
     ],
     "buttons": [
       {
-        "command": "picker:local.restful-tool.endpoints",
+        "command": "picker:fahoud.restful-tool.endpoints",
         "where": "toolbar",
         "title": "%button.endpoints%",
         "icon": "icons/request.svg",
@@ -65,13 +66,13 @@
     ],
     "menus": [
       {
-        "command": "picker:local.restful-tool.endpoints",
+        "command": "picker:fahoud.restful-tool.endpoints",
         "where": ["project"],
         "title": "%menu.endpoints%",
         "icon": "winc:list"
       },
       {
-        "command": "local.restful-tool.refresh",
+        "command": "fahoud.restful-tool.refresh",
         "where": ["project"],
         "title": "%menu.refresh%",
         "icon": "winc:refresh"
@@ -80,7 +81,7 @@
     "keybindings": [
       {
         "key": "ctrl+alt+/",
-        "command": "picker:local.restful-tool.endpoints",
+        "command": "picker:fahoud.restful-tool.endpoints",
         "platforms": ["windows"]
       }
     ]

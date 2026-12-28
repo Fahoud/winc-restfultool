@@ -15,7 +15,7 @@ import (
 	"unicode"
 )
 
-const cacheVersion = 2
+const cacheVersion = 3
 const maxCandidates = 5000
 const maxLabelRunes = 200
 

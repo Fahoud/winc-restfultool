@@ -14,5 +14,3 @@
 
 - Initial scaffold: v1 manifest, locales, icon, settings, inputs, a curl-based
   request command, a toolbar button and a project context menu entry.
-
-> AI生成
