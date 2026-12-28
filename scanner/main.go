@@ -1,27 +1,37 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
 
-const cacheVersion = 3
+const cacheVersion = 4
+const coldStartBudget = 5 * time.Second
+const checkThrottle = 2 * time.Second
 const maxCandidates = 5000
 const maxLabelRunes = 200
+const maxCachedFileBytes = 2 << 20    // 2 MB
+const maxCachedTotalBytes = 128 << 20 // 128 MB
 
 type Entry struct {
 	Value      string `json:"value"`
-	Label      string `json:"label"`
+	Label      string `json:"-"`
 	Method     string `json:"method"`
 	Path       string `json:"path"`
 	Module     string `json:"module"`
@@ -29,52 +39,89 @@ type Entry struct {
 	Unresolved bool   `json:"unresolved,omitempty"`
 }
 
+type scanStats struct {
+	JavaFiles  int   `json:"javaFiles"`
+	Endpoints  int   `json:"endpoints"`
+	Unresolved int   `json:"unresolved"`
+	DurationMs int64 `json:"durationMs"`
+	Truncated  bool  `json:"truncated"`
+	Changed    int   `json:"changedFiles"`
+	Parsed     int   `json:"parsedFiles"`
+	Full       bool  `json:"full"`
+}
+
+type pomRecord struct {
+	Path       string `json:"path"`
+	Size       int64  `json:"size"`
+	ModTime    int64  `json:"mtime"`
+	ArtifactID string `json:"artifactId"`
+}
+
+type fileRecord struct {
+	Path     string              `json:"path"`
+	Size     int64               `json:"size"`
+	ModTime  int64               `json:"mtime"`
+	Module   string              `json:"module"`
+	MetaDefs map[string][]string `json:"metaDefs,omitempty"`
+	Entries  []Entry             `json:"entries,omitempty"`
+}
+
 type cacheFile struct {
-	Version     int         `json:"version"`
-	GeneratedAt string      `json:"generatedAt"`
-	Stats       scanStats   `json:"stats"`
-	Files       []fileStamp `json:"files"`
-	Entries     []Entry     `json:"entries"`
+	Version               int          `json:"version"`
+	GeneratedAt           string       `json:"generatedAt"`
+	Stats                 scanStats    `json:"stats"`
+	ControllerAnnotations []string     `json:"controllerAnnotations"`
+	Poms                  []pomRecord  `json:"poms"`
+	Files                 []fileRecord `json:"files"`
+}
+
+type refreshState struct {
+	LastCheckedAtUnixNano int64  `json:"lastCheckedAtUnixNano"`
+	LastDurationMs        int64  `json:"lastDurationMs"`
+	LastError             string `json:"lastError"`
+}
+
+func cacheDir(root string) string {
+	return filepath.Join(root, ".winc", "restful-tool")
 }
 
 func cachePath(root string) string {
-	return filepath.Join(root, ".winc", "restful-tool", "index.json")
+	return filepath.Join(cacheDir(root), "index.json")
 }
 
-func loadOrBuildEntries(root string) ([]Entry, error) {
-	path := cachePath(root)
-	if data, err := os.ReadFile(path); err == nil {
-		var cache cacheFile
-		if json.Unmarshal(data, &cache) == nil && cache.Version == cacheVersion {
-			stamps, truncated, stampErr := currentFingerprints(root)
-			if stampErr == nil && truncated == cache.Stats.Truncated && stampsEqual(cache.Files, stamps) {
-				return cache.Entries, nil
-			}
-		}
+func statePath(root string) string {
+	return filepath.Join(cacheDir(root), "refresh.state")
+}
+
+func loadCache(root string) (*cacheFile, error) {
+	data, err := os.ReadFile(cachePath(root))
+	if err != nil {
+		return nil, err
 	}
-	scan := scanWorkspace(root)
-	writeErr := writeCache(path, scan.Entries, scan.Files, scan.Stats)
-	return scan.Entries, writeErr
+	var cache cacheFile
+	if err := json.Unmarshal(data, &cache); err != nil {
+		return nil, &cacheContentError{cause: fmt.Errorf("缓存 JSON 解析失败: %w", err)}
+	}
+	if cache.Version != cacheVersion {
+		return nil, &cacheContentError{cause: fmt.Errorf("缓存版本 %d 与当前版本 %d 不符", cache.Version, cacheVersion)}
+	}
+	return &cache, nil
 }
 
-func writeCache(path string, entries []Entry, files []fileStamp, stats scanStats) error {
-	dir := filepath.Dir(path)
+func writeCache(root string, cache *cacheFile) error {
+	dir := cacheDir(root)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	if entries == nil {
-		entries = []Entry{}
+	cache.Version = cacheVersion
+	cache.GeneratedAt = time.Now().Format(time.RFC3339)
+	if cache.Poms == nil {
+		cache.Poms = []pomRecord{}
 	}
-	if files == nil {
-		files = []fileStamp{}
+	if cache.Files == nil {
+		cache.Files = []fileRecord{}
 	}
-	payload, err := json.MarshalIndent(cacheFile{
-		Version:     cacheVersion,
-		GeneratedAt: time.Now().Format(time.RFC3339),
-		Stats:       stats,
-		Files:       files,
-		Entries:     entries,
-	}, "", "  ")
+	payload, err := json.Marshal(cache)
 	if err != nil {
 		return err
 	}
@@ -92,11 +139,555 @@ func writeCache(path string, entries []Entry, files []fileStamp, stats scanStats
 		os.Remove(tmpName)
 		return err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := os.Rename(tmpName, cachePath(root)); err != nil {
 		os.Remove(tmpName)
 		return err
 	}
 	return nil
+}
+
+func sortedAnnotationNames(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for name := range set {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func controllerAnnotationSet(metaDefs map[string][]string) map[string]bool {
+	set := map[string]bool{"Controller": true, "RestController": true}
+	changed := true
+	for changed {
+		changed = false
+		for name, parents := range metaDefs {
+			if set[name] {
+				continue
+			}
+			for _, parent := range parents {
+				if set[parent] {
+					set[name] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	return set
+}
+
+func readFileForScan(abs string, size int64, retained *atomic.Int64) ([]byte, bool, error) {
+	if size > maxCachedFileBytes || retained.Load() > maxCachedTotalBytes {
+		return nil, false, nil
+	}
+	data, err := os.ReadFile(abs)
+	if err != nil {
+		return nil, false, err
+	}
+	retained.Add(int64(len(data)))
+	return data, true, nil
+}
+
+func parallelMap(n, workers int, fn func(i int)) {
+	if n == 0 {
+		return
+	}
+	if workers <= 1 || n == 1 {
+		for i := 0; i < n; i++ {
+			fn(i)
+		}
+		return
+	}
+	if workers > n {
+		workers = n
+	}
+	ch := make(chan int)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for i := range ch {
+				fn(i)
+			}
+		}()
+	}
+	for i := 0; i < n; i++ {
+		ch <- i
+	}
+	close(ch)
+	wg.Wait()
+}
+
+type scanResult struct {
+	Cache    *cacheFile
+	Entries  []Entry
+	Changed  int
+	Parsed   int
+	Full     bool
+	Duration time.Duration
+}
+
+type scanWorkItem struct {
+	stamp   fileStamp
+	abs     string
+	data    []byte
+	kept    bool
+	changed bool
+}
+
+// buildIndex 按缓存差量构建索引；old==nil 或 full==true 时全量重建。
+// ctx 取消时中止构建并返回 ctx.Err()，不写入半成品缓存。
+func buildIndex(ctx context.Context, root string, old *cacheFile, full bool) (*scanResult, error) {
+	start := time.Now()
+	src, err := collectSourceFiles(root)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if old != nil && old.Stats.Truncated != src.Truncated {
+		full = true
+	}
+
+	oldPoms := map[string]pomRecord{}
+	oldFiles := map[string]fileRecord{}
+	if old != nil && !full {
+		for _, p := range old.Poms {
+			oldPoms[p.Path] = p
+		}
+		for _, f := range old.Files {
+			oldFiles[f.Path] = f
+		}
+	}
+
+	// 1. pom 差量与模块映射（若 pom 变化则重算模块名，不重新解析 Java）。
+	pomChanged := full
+	pomDirs := map[string]string{}
+	for _, p := range src.Poms {
+		abs := filepath.Join(root, filepath.FromSlash(p.Path))
+		dir := filepath.ToSlash(filepath.Dir(p.Path))
+		if prev, ok := oldPoms[p.Path]; ok && !full && prev.Size == p.Size && prev.ModTime == p.ModTime {
+			pomDirs[dir] = prev.ArtifactID
+		} else {
+			pomChanged = true
+			pomDirs[dir] = parsePomArtifactID(abs)
+		}
+	}
+	if !pomChanged && len(oldPoms) != len(src.Poms) {
+		pomChanged = true
+	}
+
+	// 2. java 差量。
+	javaCount := len(src.Java)
+	items := make([]scanWorkItem, javaCount)
+	srcPaths := make(map[string]struct{}, javaCount)
+	for _, st := range src.Java {
+		srcPaths[st.Path] = struct{}{}
+	}
+	changedCount := 0
+	for i, st := range src.Java {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		abs := filepath.Join(root, filepath.FromSlash(st.Path))
+		prev, ok := oldFiles[st.Path]
+		changed := full || !ok || prev.Size != st.Size || prev.ModTime != st.ModTime
+		if !changed {
+			items[i] = scanWorkItem{stamp: st, abs: abs}
+			continue
+		}
+		changedCount++
+		items[i] = scanWorkItem{stamp: st, abs: abs, changed: true}
+	}
+	// 缓存中存在、磁盘上消失的文件计入变化数（记录随 src 列表重组而自然移除）。
+	for path := range oldFiles {
+		if _, ok := srcPaths[path]; !ok {
+			changedCount++
+		}
+	}
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 16 {
+		workers = 16
+	}
+	if workers < 1 {
+		workers = 1
+	}
+
+	// 3. 阶段 A：并发读取全部变更文件（按上限驻留内存）并提取 @interface 定义。
+	// 读失败的文件保留空数据，由阶段 B 重读；仍失败则中止构建，避免破坏缓存。
+	retained := &atomic.Int64{}
+	var metaMu sync.Mutex
+	metaDefs := map[string][]string{}
+	parallelMap(javaCount, workers, func(i int) {
+		if ctx.Err() != nil || !items[i].changed {
+			return
+		}
+		data, kept, err := readFileForScan(items[i].abs, items[i].stamp.Size, retained)
+		if err != nil {
+			return
+		}
+		items[i].data = data
+		items[i].kept = kept
+		if kept && bytes.Contains(data, []byte("@interface")) {
+			defs := parseMetaDefsFromData(data)
+			metaMu.Lock()
+			for name, parents := range defs {
+				metaDefs[name] = parents
+			}
+			metaMu.Unlock()
+		}
+	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// 合并未变更文件的 metaDefs，重算生效的 Controller 注解集合。
+	var oldAnnotations []string
+	if old != nil && !full {
+		oldAnnotations = old.ControllerAnnotations
+		buildItemIndex := make(map[string]int, javaCount)
+		for i := range items {
+			buildItemIndex[items[i].stamp.Path] = i
+		}
+		for _, rec := range old.Files {
+			if len(rec.MetaDefs) == 0 {
+				continue
+			}
+			if idx, ok := buildItemIndex[rec.Path]; ok && !items[idx].changed {
+				for name, parents := range rec.MetaDefs {
+					metaDefs[name] = parents
+				}
+			}
+		}
+	}
+	controllerSet := controllerAnnotationSet(metaDefs)
+	annotationsChanged := !stringSlicesEqual(oldAnnotations, sortedAnnotationNames(controllerSet))
+	if annotationsChanged && old != nil && !full {
+		// 自定义元注解定义变化：升级为全量重解析。
+		full = true
+		changedCount = javaCount
+		for i := range items {
+			items[i].changed = true
+		}
+	}
+
+	// 4. 阶段 B：按 Controller 注解预筛，只对疑似 Controller 的文件完整解析。
+	// 数据未驻留的文件在此处直接读盘；空文件（长度 0）同样产出正常记录。
+	// 任何读盘失败都中止构建并保留旧缓存。
+	annotationTags := make([][]byte, 0, len(controllerSet))
+	for name := range controllerSet {
+		annotationTags = append(annotationTags, []byte("@"+name))
+	}
+	records := make([]fileRecord, javaCount)
+	parseCount := 0
+	var recMu sync.Mutex
+	var readFailure error
+	parallelMap(javaCount, workers, func(i int) {
+		if ctx.Err() != nil || !items[i].changed {
+			return
+		}
+		st := items[i].stamp
+		data := items[i].data
+		if !items[i].kept {
+			var rerr error
+			data, rerr = os.ReadFile(items[i].abs)
+			if rerr != nil {
+				recMu.Lock()
+				if readFailure == nil {
+					readFailure = fmt.Errorf("读取 %s 失败: %w", st.Path, rerr)
+				}
+				recMu.Unlock()
+				return
+			}
+		}
+		needsFullParse := false
+		for _, tag := range annotationTags {
+			if bytes.Contains(data, tag) {
+				needsFullParse = true
+				break
+			}
+		}
+		rec := fileRecord{
+			Path:    st.Path,
+			Size:    st.Size,
+			ModTime: st.ModTime,
+			Module:  resolveModule(st.Path, pomDirs),
+			Entries: []Entry{},
+		}
+		if defs := parseMetaDefsFromData(data); len(defs) > 0 {
+			rec.MetaDefs = defs
+		}
+		if needsFullParse {
+			rec.Entries = parseControllerFile(st.Path, rec.Module, data, controllerSet)
+			recMu.Lock()
+			parseCount++
+			recMu.Unlock()
+		}
+		records[i] = rec
+	})
+	if readFailure != nil {
+		return nil, readFailure
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// 5. 合并未变更文件记录（pom 变化时只重算 module 与 entry.Module）。
+	for i := range items {
+		if items[i].changed {
+			continue
+		}
+		rec := oldFiles[items[i].stamp.Path]
+		if pomChanged {
+			rec.Module = resolveModule(rec.Path, pomDirs)
+			for j := range rec.Entries {
+				rec.Entries[j].Module = rec.Module
+			}
+		}
+		records[i] = rec
+	}
+
+	// 6. 组装缓存与扁平化 entries。
+	files := make([]fileRecord, 0, javaCount)
+	entries := make([]Entry, 0)
+	unresolved := 0
+	for _, rec := range records {
+		files = append(files, rec)
+		for _, e := range rec.Entries {
+			entries = append(entries, e)
+			if e.Unresolved {
+				unresolved++
+			}
+		}
+	}
+	poms := make([]pomRecord, 0, len(src.Poms))
+	for _, p := range src.Poms {
+		poms = append(poms, pomRecord{Path: p.Path, Size: p.Size, ModTime: p.ModTime, ArtifactID: pomDirs[filepath.ToSlash(filepath.Dir(p.Path))]})
+	}
+	elapsed := time.Since(start)
+	cache := &cacheFile{
+		Version:     cacheVersion,
+		GeneratedAt: time.Now().Format(time.RFC3339),
+		Stats: scanStats{
+			JavaFiles:  javaCount,
+			Endpoints:  len(entries),
+			Unresolved: unresolved,
+			DurationMs: elapsed.Milliseconds(),
+			Truncated:  src.Truncated,
+			Changed:    changedCount,
+			Parsed:     parseCount,
+			Full:       full,
+		},
+		ControllerAnnotations: sortedAnnotationNames(controllerSet),
+		Poms:                  poms,
+		Files:                 files,
+	}
+	return &scanResult{
+		Cache:    cache,
+		Entries:  entries,
+		Changed:  changedCount,
+		Parsed:   parseCount,
+		Full:     full,
+		Duration: elapsed,
+	}, nil
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func loadEntriesFromCache(cache *cacheFile) []Entry {
+	var entries []Entry
+	for _, rec := range cache.Files {
+		entries = append(entries, rec.Entries...)
+	}
+	return entries
+}
+
+func loadOrBuildEntries(root string, allowBackground bool) ([]Entry, error) {
+	cache, err := loadCacheWithRetry(root)
+	if err == nil {
+		if allowBackground && shouldTriggerCheck(root) {
+			startBackgroundCheck(root)
+		}
+		return loadEntriesFromCache(cache), nil
+	}
+	// 无缓存：在 5s 预算内同步构建；超预算转后台并返回空。
+	ctx, cancel := context.WithTimeout(context.Background(), coldStartBudget)
+	defer cancel()
+	lock, lockErr := acquireLock(root, 0)
+	if lockErr != nil {
+		startBackgroundCheck(root)
+		return []Entry{}, lockErr
+	}
+	res, buildErr := buildIndex(ctx, root, nil, true)
+	releaseLock(lock)
+	if buildErr == nil {
+		res.Cache.Stats.DurationMs = res.Duration.Milliseconds()
+		if werr := writeCache(root, res.Cache); werr != nil {
+			return res.Entries, werr
+		}
+		updateState(root, nil)
+		return res.Entries, nil
+	}
+	fmt.Fprintln(os.Stderr, "冷启动索引构建未完成，已转后台:", buildErr)
+	startBackgroundCheck(root)
+	return []Entry{}, nil
+}
+
+func shouldTriggerCheck(root string) bool {
+	data, err := os.ReadFile(statePath(root))
+	if err != nil {
+		return true
+	}
+	var st refreshState
+	if json.Unmarshal(data, &st) != nil {
+		return true
+	}
+	last := time.Unix(0, st.LastCheckedAtUnixNano)
+	return time.Since(last) >= checkThrottle
+}
+
+func startBackgroundCheck(root string) {
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	devnull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		return
+	}
+	defer devnull.Close()
+	cmd := exec.Command(exe, "--mode", "check", root)
+	// 后台进程不得继承调用方（Winc/控制台）的标准句柄，否则调用方会一直等到
+	// 后台校验结束才看到输出结束，甚至管道死锁。
+	cmd.Stdin = devnull
+	cmd.Stdout = devnull
+	cmd.Stderr = devnull
+	detachBackground(cmd)
+	_ = cmd.Start()
+	// 不等待子进程；释放 Go 侧句柄。
+	if cmd.Process != nil {
+		_ = cmd.Process.Release()
+	}
+}
+
+// loadCacheWithRetry 读取缓存；文件读取失败（如与写入方或杀软瞬时争用）时短暂重试。
+// 文件不存在、版本不符或 JSON 损坏不重试，直接返回错误。
+func loadCacheWithRetry(root string) (*cacheFile, error) {
+	cache, err := loadCache(root)
+	if err == nil {
+		return cache, nil
+	}
+	if errors.Is(err, fs.ErrNotExist) || isCacheContentError(err) {
+		return nil, err
+	}
+	// 其余情况（如瞬时共享冲突）短暂重试。
+	var lastErr = err
+	for attempt := 0; attempt < 3; attempt++ {
+		time.Sleep(25 * time.Millisecond)
+		cache, err = loadCache(root)
+		if err == nil {
+			return cache, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+// isCacheContentError 判断缓存读取错误是否为内容问题（版本/格式），这类错误重试无意义。
+type cacheContentError struct{ cause error }
+
+func (e *cacheContentError) Error() string { return e.cause.Error() }
+
+func isCacheContentError(err error) bool {
+	var content *cacheContentError
+	return errors.As(err, &content)
+}
+
+func rebuildCache(root string, full bool, lockWait time.Duration) (*scanResult, error) {
+	lock, err := acquireLock(root, lockWait)
+	if err != nil {
+		return nil, errLockBusy
+	}
+	defer releaseLock(lock)
+	var old *cacheFile
+	if !full {
+		old, _ = loadCacheWithRetry(root)
+		if old == nil {
+			// 没有可用缓存：退化为全量。
+			old = nil
+			full = true
+		}
+	}
+	res, err := buildIndex(context.Background(), root, old, full)
+	if err != nil {
+		updateState(root, err)
+		return nil, err
+	}
+	res.Cache.Stats.DurationMs = res.Duration.Milliseconds()
+	if err := writeCache(root, res.Cache); err != nil {
+		updateState(root, err)
+		return nil, err
+	}
+	updateState(root, nil)
+	return res, nil
+}
+
+// errLockBusy 表示已有另一个进程在构建索引。
+var errLockBusy = errors.New("另一个索引构建正在进行")
+
+func refresh(root string) {
+	res, err := rebuildCache(root, true, 5*time.Second)
+	if err != nil {
+		if err == errLockBusy {
+			fmt.Fprintln(os.Stderr, "后台索引校验进行中，请稍后重试。")
+		}
+		fmt.Fprintln(os.Stderr, "刷新失败:", err)
+		os.Exit(1)
+	}
+	stats := res.Cache.Stats
+	rel := filepath.ToSlash(filepath.Join(".winc", "restful-tool", "index.json"))
+	fmt.Printf("刷新完成：%d 个接口，耗时 %d ms，扫描 %d 个文件（重解析 %d 个），缓存 %s\n",
+		stats.Endpoints, res.Duration.Milliseconds(), stats.JavaFiles, res.Parsed, rel)
+}
+
+func check(root string) {
+	res, err := rebuildCache(root, false, 0)
+	if err == errLockBusy {
+		// 已有校验在跑，本次直接退出。
+		return
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "索引校验失败:", err)
+		os.Exit(1)
+	}
+	stats := res.Cache.Stats
+	fmt.Printf("索引校验完成：%d 个接口，变化 %d 个文件，耗时 %d ms\n",
+		stats.Endpoints, stats.Changed, res.Duration.Milliseconds())
+}
+
+func entryLabel(e Entry) string {
+	pathText := e.Path
+	if e.Unresolved {
+		pathText = "[路径未解析] " + pathText
+	}
+	return sanitizeField(e.Method + " " + pathText)
+}
+
+func entryDetail(e Entry) string {
+	return sanitizeField(e.Module + " · " + e.Controller + " · " + e.Value)
 }
 
 func normalize(text string) []rune {
@@ -307,13 +898,23 @@ func filterEntries(entries []Entry, keyword string) []Entry {
 }
 
 func discover(root, keyword string) {
-	entries, cacheErr := loadOrBuildEntries(root)
+	entries, cacheErr := loadOrBuildEntries(root, false)
 	if cacheErr != nil {
 		fmt.Fprintln(os.Stderr, "缓存写入失败（仍返回结果）:", cacheErr)
 	}
 	for _, entry := range filterEntries(entries, keyword) {
-		fmt.Printf("%s\t%s\n", entry.Value, truncateRunes(entry.Label, maxLabelRunes))
+		fmt.Printf("%s\t%s\n", entry.Value, truncateRunes(discoverLabel(entry), maxLabelRunes))
 	}
+}
+
+// discoverLabel 保持旧版 discover 输出格式：`<METHOD> <path> · <module> · <controller> · <value>`，
+// 未解析路径在最前面追加 `[路径未解析] `。
+func discoverLabel(e Entry) string {
+	text := fmt.Sprintf("%s %s · %s · %s · %s", e.Method, e.Path, e.Module, e.Controller, e.Value)
+	if e.Unresolved {
+		text = "[路径未解析] " + text
+	}
+	return sanitizeField(text)
 }
 
 func sanitizeField(text string) string {
@@ -321,38 +922,13 @@ func sanitizeField(text string) string {
 }
 
 func provider(root, keyword string) {
-	entries, cacheErr := loadOrBuildEntries(root)
+	entries, cacheErr := loadOrBuildEntries(root, true)
 	if cacheErr != nil {
 		fmt.Fprintln(os.Stderr, "缓存写入失败（仍返回结果）:", cacheErr)
 	}
 	for _, entry := range filterEntries(entries, keyword) {
-		pathText := entry.Path
-		if entry.Unresolved {
-			pathText = "[路径未解析] " + pathText
-		}
-		label := sanitizeField(entry.Method + " " + pathText)
-		detail := sanitizeField(entry.Module + " · " + entry.Controller + " · " + entry.Value)
-		fmt.Printf("%s\t%s\t%s\n", sanitizeField(entry.Value), label, detail)
+		fmt.Printf("%s\t%s\t%s\n", sanitizeField(entry.Value), entryLabel(entry), entryDetail(entry))
 	}
-}
-
-func rebuildCache(root string) (int, time.Duration, error) {
-	start := time.Now()
-	_ = os.Remove(cachePath(root))
-	scan := scanWorkspace(root)
-	if err := writeCache(cachePath(root), scan.Entries, scan.Files, scan.Stats); err != nil {
-		return 0, 0, err
-	}
-	return len(scan.Entries), time.Since(start), nil
-}
-
-func refresh(root string) {
-	count, elapsed, err := rebuildCache(root)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "刷新失败:", err)
-		os.Exit(1)
-	}
-	fmt.Printf("刷新完成：%d 个接口，耗时 %d ms，缓存 %s\n", count, elapsed.Milliseconds(), filepath.ToSlash(filepath.Join(".winc", "restful-tool", "index.json")))
 }
 
 func parseEndpoint(endpoint string) (relPath string, line int, err error) {
@@ -415,7 +991,7 @@ func openURI(uri string) error {
 func main() {
 	args := os.Args[1:]
 	if len(args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: restful-tool.exe --mode <provider|locate|refresh> <root> [query|endpoint]")
+		fmt.Fprintln(os.Stderr, "usage: restful-tool.exe --mode <provider|discover|locate|refresh|check> <root> [query|endpoint]")
 		os.Exit(1)
 	}
 	mode := args[0]
@@ -444,6 +1020,8 @@ func main() {
 		locate(root, value)
 	case "refresh":
 		refresh(root)
+	case "check":
+		check(root)
 	default:
 		fmt.Fprintf(os.Stderr, "未知模式：%s\n", mode)
 		os.Exit(1)

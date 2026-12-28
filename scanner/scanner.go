@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
-	"time"
 )
 
 const maxScanFiles = 50000
@@ -21,18 +21,78 @@ type fileStamp struct {
 	ModTime int64  `json:"mtime"`
 }
 
-type scanStats struct {
-	JavaFiles  int   `json:"javaFiles"`
-	Endpoints  int   `json:"endpoints"`
-	Unresolved int   `json:"unresolved"`
-	DurationMs int64 `json:"durationMs"`
-	Truncated  bool  `json:"truncated"`
+type sourceList struct {
+	Java      []fileStamp
+	Poms      []fileStamp
+	Truncated bool
 }
 
-type scanResult struct {
-	Entries []Entry
-	Files   []fileStamp
-	Stats   scanStats
+func sortFileStamps(list []fileStamp) {
+	sort.Slice(list, func(i, j int) bool { return list[i].Path < list[j].Path })
+}
+
+func collectSourceFiles(root string) (sourceList, error) {
+	var out sourceList
+	rootClean := filepath.Clean(root)
+	walkErr := filepath.WalkDir(rootClean, func(p string, d fs.DirEntry, inErr error) error {
+		if inErr != nil {
+			if d != nil && d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if p == rootClean {
+				return nil
+			}
+			switch name {
+			case "target", "build", "out", "node_modules", ".git", ".winc":
+				return fs.SkipDir
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				return fs.SkipDir
+			}
+			if name == "test" && filepath.Base(filepath.Dir(p)) == "src" {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		lower := strings.ToLower(name)
+		isJava := strings.HasSuffix(lower, ".java")
+		isPom := lower == "pom.xml"
+		if !isJava && !isPom {
+			return nil
+		}
+		if isJava && len(out.Java) >= maxScanFiles {
+			out.Truncated = true
+			return fs.SkipAll
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return nil
+		}
+		rel, rerr := filepath.Rel(rootClean, p)
+		if rerr != nil {
+			return nil
+		}
+		st := fileStamp{Path: filepath.ToSlash(rel), Size: info.Size(), ModTime: info.ModTime().UnixNano()}
+		if isPom {
+			out.Poms = append(out.Poms, st)
+		} else {
+			out.Java = append(out.Java, st)
+		}
+		return nil
+	})
+	sortFileStamps(out.Java)
+	sortFileStamps(out.Poms)
+	if walkErr != nil && !errors.Is(walkErr, fs.SkipAll) {
+		return out, walkErr
+	}
+	return out, nil
 }
 
 type javaAnnotation struct {
@@ -55,88 +115,86 @@ type classMapping struct {
 	Raw        string
 }
 
-func collectSourceFiles(root string) (javaFiles []string, stamps []fileStamp, truncated bool, err error) {
-	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, inErr error) error {
-		if inErr != nil {
-			if d != nil && d.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		rel, rerr := filepath.Rel(root, path)
-		if rerr != nil {
-			return nil
-		}
-		relSlash := filepath.ToSlash(rel)
-		name := d.Name()
-		if d.IsDir() {
-			if rel == "." {
-				return nil
-			}
-			if name == "target" || name == "build" || name == "out" || name == "node_modules" || name == ".git" || name == ".winc" {
-				return fs.SkipDir
-			}
-			if d.Type()&os.ModeSymlink != 0 {
-				return fs.SkipDir
-			}
-			if name == "test" && filepath.Base(filepath.Dir(path)) == "src" {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		lower := strings.ToLower(name)
-		if strings.HasSuffix(lower, ".java") {
-			if len(javaFiles) >= maxScanFiles {
-				truncated = true
-				return fs.SkipAll
-			}
-			info, ierr := d.Info()
-			if ierr != nil {
-				return nil
-			}
-			javaFiles = append(javaFiles, path)
-			stamps = append(stamps, fileStamp{Path: relSlash, Size: info.Size(), ModTime: info.ModTime().UnixNano()})
-		} else if lower == "pom.xml" {
-			info, ierr := d.Info()
-			if ierr != nil {
-				return nil
-			}
-			stamps = append(stamps, fileStamp{Path: relSlash, Size: info.Size(), ModTime: info.ModTime().UnixNano()})
-		}
-		return nil
-	})
-	if walkErr != nil && !errors.Is(walkErr, fs.SkipAll) {
-		return nil, nil, truncated, walkErr
-	}
-	sort.Strings(javaFiles)
-	sort.Slice(stamps, func(i, j int) bool { return stamps[i].Path < stamps[j].Path })
-	return javaFiles, stamps, truncated, nil
+var (
+	annotationDefRe = regexp.MustCompile(`@interface\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
+	classDeclRe     = regexp.MustCompile(`\bclass\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
+	abstractModRe   = regexp.MustCompile(`\babstract\b`)
+)
+
+var (
+	pomParentRe   = regexp.MustCompile(`(?s)<parent>.*?</parent>`)
+	pomCommentRe  = regexp.MustCompile(`(?s)<!--.*?-->`)
+	pomArtifactRe = regexp.MustCompile(`(?s)<artifactId>\s*([^<]+?)\s*</artifactId>`)
+)
+
+// literalMasker 复刻原先 maskJavaLiterals 的字符状态机：把字符串/字符字面量替换为空格。
+type literalMasker struct {
+	state   int // 0 code, 1 string, 2 char
+	escaped bool
 }
 
-func currentFingerprints(root string) ([]fileStamp, bool, error) {
-	_, stamps, truncated, err := collectSourceFiles(root)
-	return stamps, truncated, err
-}
-
-func stampsEqual(a, b []fileStamp) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
+func (m *literalMasker) feed(c byte) byte {
+	switch m.state {
+	case 0:
+		if c == '"' {
+			m.state = 1
+			m.escaped = false
+			return ' '
 		}
+		if c == '\'' {
+			m.state = 2
+			m.escaped = false
+			return ' '
+		}
+		return c
+	case 1:
+		if m.escaped {
+			m.escaped = false
+			return ' '
+		}
+		if c == '\\' {
+			m.escaped = true
+			return ' '
+		}
+		if c == '"' || c == '\n' || c == '\r' {
+			m.state = 0
+		}
+		if c != '\n' && c != '\r' {
+			return ' '
+		}
+		return c
+	default: // state 2, char literal
+		if m.escaped {
+			m.escaped = false
+			return ' '
+		}
+		if c == '\\' {
+			m.escaped = true
+			return ' '
+		}
+		if c == '\'' || c == '\n' || c == '\r' {
+			m.state = 0
+		}
+		if c != '\n' && c != '\r' {
+			return ' '
+		}
+		return c
 	}
-	return true
 }
 
-func stripJavaComments(src string) string {
-	b := []byte(src)
-	out := make([]byte, len(b))
-	copy(out, b)
+// scanJavaSource 单遍扫描源码，同时产出：
+//   - code：注释替换为空格的源码（保留字符串字面量，用于提取注解参数与类名）
+//   - mask：在 code 基础上把字符串/字符字面量也替换为空格（用于结构扫描）
+//
+// 结果与原先依次执行 stripJavaComments + maskJavaLiterals 完全一致。
+func scanJavaSource(src []byte) (code, mask string) {
+	codeBuf := make([]byte, len(src))
+	maskBuf := make([]byte, len(src))
+	var masker literalMasker
+	emit := func(idx int, c byte) {
+		codeBuf[idx] = c
+		maskBuf[idx] = masker.feed(c)
+	}
 	const (
 		stateCode = iota
 		stateLineComment
@@ -146,40 +204,51 @@ func stripJavaComments(src string) string {
 	)
 	state := stateCode
 	escaped := false
-	for i := 0; i < len(b); i++ {
-		c := b[i]
+	for i := 0; i < len(src); i++ {
+		c := src[i]
 		switch state {
 		case stateCode:
-			if c == '/' && i+1 < len(b) && b[i+1] == '/' {
-				out[i], out[i+1] = ' ', ' '
+			if c == '/' && i+1 < len(src) && src[i+1] == '/' {
+				emit(i, ' ')
+				emit(i+1, ' ')
 				i++
 				state = stateLineComment
-			} else if c == '/' && i+1 < len(b) && b[i+1] == '*' {
-				out[i], out[i+1] = ' ', ' '
+			} else if c == '/' && i+1 < len(src) && src[i+1] == '*' {
+				emit(i, ' ')
+				emit(i+1, ' ')
 				i++
 				state = stateBlockComment
 			} else if c == '"' {
 				state = stateString
 				escaped = false
+				emit(i, c)
 			} else if c == '\'' {
 				state = stateChar
 				escaped = false
+				emit(i, c)
+			} else {
+				emit(i, c)
 			}
 		case stateLineComment:
 			if c == '\n' || c == '\r' {
 				state = stateCode
+				emit(i, c)
 			} else {
-				out[i] = ' '
+				emit(i, ' ')
 			}
 		case stateBlockComment:
-			if c == '*' && i+1 < len(b) && b[i+1] == '/' {
-				out[i], out[i+1] = ' ', ' '
+			if c == '*' && i+1 < len(src) && src[i+1] == '/' {
+				emit(i, ' ')
+				emit(i+1, ' ')
 				i++
 				state = stateCode
 			} else if c != '\n' && c != '\r' {
-				out[i] = ' '
+				emit(i, ' ')
+			} else {
+				emit(i, c)
 			}
 		case stateString:
+			emit(i, c)
 			if escaped {
 				escaped = false
 			} else if c == '\\' {
@@ -188,6 +257,7 @@ func stripJavaComments(src string) string {
 				state = stateCode
 			}
 		case stateChar:
+			emit(i, c)
 			if escaped {
 				escaped = false
 			} else if c == '\\' {
@@ -197,61 +267,7 @@ func stripJavaComments(src string) string {
 			}
 		}
 	}
-	return string(out)
-}
-
-func maskJavaLiterals(codeNoComments string) string {
-	b := []byte(codeNoComments)
-	out := make([]byte, len(b))
-	copy(out, b)
-	state := 0 // 0 code, 1 string, 2 char
-	escaped := false
-	for i := 0; i < len(b); i++ {
-		c := b[i]
-		switch state {
-		case 0:
-			if c == '"' {
-				out[i] = ' '
-				state = 1
-				escaped = false
-			} else if c == '\'' {
-				out[i] = ' '
-				state = 2
-				escaped = false
-			}
-		case 1:
-			if escaped {
-				escaped = false
-				out[i] = ' '
-			} else if c == '\\' {
-				escaped = true
-				out[i] = ' '
-			} else {
-				if c == '"' || c == '\n' || c == '\r' {
-					state = 0
-				}
-				if c != '\n' && c != '\r' {
-					out[i] = ' '
-				}
-			}
-		case 2:
-			if escaped {
-				escaped = false
-				out[i] = ' '
-			} else if c == '\\' {
-				escaped = true
-				out[i] = ' '
-			} else {
-				if c == '\'' || c == '\n' || c == '\r' {
-					state = 0
-				}
-				if c != '\n' && c != '\r' {
-					out[i] = ' '
-				}
-			}
-		}
-	}
-	return string(out)
+	return string(codeBuf), string(maskBuf)
 }
 
 func computeDepths(mask string) []int {
@@ -269,6 +285,24 @@ func computeDepths(mask string) []int {
 		}
 	}
 	depths[len(mask)] = depth
+	return depths
+}
+
+// computeParenDepths 记录每个位置之前尚未闭合的 '(' 数量（原 prefixStart 里逐次计算的 parenAt 数组）。
+func computeParenDepths(mask string) []int {
+	depths := make([]int, len(mask))
+	paren := 0
+	for i := 0; i < len(mask); i++ {
+		depths[i] = paren
+		switch mask[i] {
+		case '(':
+			paren++
+		case ')':
+			if paren > 0 {
+				paren--
+			}
+		}
+	}
 	return depths
 }
 
@@ -380,24 +414,11 @@ func extractAnnotations(code, mask string, start, end int, starts []int) []javaA
 	return out
 }
 
-func prefixStart(mask string, depths []int, idx int) int {
-	parenAt := make([]int, idx)
-	paren := 0
-	for i := 0; i < idx && i < len(mask); i++ {
-		parenAt[i] = paren
-		switch mask[i] {
-		case '(':
-			paren++
-		case ')':
-			if paren > 0 {
-				paren--
-			}
-		}
-	}
+func prefixStart(mask string, depths, parenDepths []int, idx int) int {
 	for i := idx - 1; i >= 0; i-- {
 		// Ignore tokens inside parentheses (e.g. annotation arguments like
 		// @RequestMapping({ "/a" }) whose closing brace is at depth 0 again).
-		if i < len(parenAt) && parenAt[i] != 0 {
+		if i < len(parenDepths) && parenDepths[i] != 0 {
 			continue
 		}
 		if mask[i] == ';' && depths[i] == 0 {
@@ -708,47 +729,6 @@ func isMappingAnnotation(name string) bool {
 	return false
 }
 
-func buildControllerAnnotationSet(javaFiles []string) map[string]bool {
-	set := map[string]bool{"Controller": true, "RestController": true}
-	meta := map[string][]string{}
-	re := regexp.MustCompile(`@interface\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
-	for _, file := range javaFiles {
-		data, err := os.ReadFile(file)
-		if err != nil || !bytes.Contains(data, []byte("@interface")) {
-			continue
-		}
-		code := stripJavaComments(string(data))
-		mask := maskJavaLiterals(code)
-		starts := lineStartsOf(code)
-		depths := computeDepths(mask)
-		for _, loc := range re.FindAllStringSubmatchIndex(mask, -1) {
-			name := mask[loc[2]:loc[3]]
-			start := prefixStart(mask, depths, loc[0])
-			anns := extractAnnotations(code, mask, start, loc[0], starts)
-			for _, ann := range anns {
-				meta[name] = append(meta[name], ann.Name)
-			}
-		}
-	}
-	changed := true
-	for changed {
-		changed = false
-		for name, parents := range meta {
-			if set[name] {
-				continue
-			}
-			for _, parent := range parents {
-				if set[parent] {
-					set[name] = true
-					changed = true
-					break
-				}
-			}
-		}
-	}
-	return set
-}
-
 func joinApiPath(classPath, methodPath string) string {
 	var segments []string
 	add := func(raw string) {
@@ -766,18 +746,8 @@ func joinApiPath(classPath, methodPath string) string {
 	return "/" + strings.Join(segments, "/")
 }
 
-type moduleResolver struct {
-	root     string
-	cache    map[string]string
-	pomCache map[string]string
-}
-
-var pomParentRe = regexp.MustCompile(`(?s)<parent>.*?</parent>`)
-var pomCommentRe = regexp.MustCompile(`(?s)<!--.*?-->`)
-var pomArtifactRe = regexp.MustCompile(`(?s)<artifactId>\s*([^<]+?)\s*</artifactId>`)
-
-func parsePomArtifactID(path string) string {
-	data, err := os.ReadFile(path)
+func parsePomArtifactID(pomFilePath string) string {
+	data, err := os.ReadFile(pomFilePath)
 	if err != nil {
 		return ""
 	}
@@ -790,62 +760,41 @@ func parsePomArtifactID(path string) string {
 	return ""
 }
 
-func (m *moduleResolver) resolve(filePath string) string {
-	dir := filepath.Dir(filePath)
-	if name, ok := m.cache[dir]; ok {
-		return name
-	}
-	for d := dir; ; {
-		if name, ok := m.pomCache[d]; ok {
-			if name == "" {
-				rel, _ := filepath.Rel(m.root, d)
-				if rel == "." {
-					name = "(root)"
-				} else {
-					name = filepath.ToSlash(rel)
-				}
+// resolveModule 用扫描阶段收集到的 pom 目录表计算文件所属模块名，语义与原 moduleResolver 一致：
+// 就近 pom.xml 的 artifactId，为空则用相对目录；找不到 pom 则取顶层目录名。
+func resolveModule(relSlash string, pomDirs map[string]string) string {
+	origDir := path.Dir(filepath.ToSlash(relSlash))
+	dir := origDir
+	for {
+		if artifact, ok := pomDirs[dir]; ok {
+			if artifact != "" {
+				return artifact
 			}
-			m.cache[dir] = name
-			return name
-		}
-		pomPath := filepath.Join(d, "pom.xml")
-		if info, err := os.Stat(pomPath); err == nil && !info.IsDir() {
-			artifact := parsePomArtifactID(pomPath)
-			m.pomCache[d] = artifact
-			name := artifact
-			if name == "" {
-				rel, _ := filepath.Rel(m.root, d)
-				if rel == "." {
-					name = "(root)"
-				} else {
-					name = filepath.ToSlash(rel)
-				}
+			if dir == "." || dir == "/" || dir == "" {
+				return "(root)"
 			}
-			m.cache[dir] = name
-			return name
+			return dir
 		}
-		if d == m.root {
+		if dir == "." || dir == "/" || dir == "" {
 			break
 		}
-		parent := filepath.Dir(d)
-		if parent == d {
+		parent := path.Dir(dir)
+		if parent == dir {
 			break
 		}
-		d = parent
+		dir = parent
 	}
-	rel, _ := filepath.Rel(m.root, dir)
-	if rel == "." {
+	if origDir == "." || origDir == "/" || origDir == "" {
 		return "(root)"
 	}
-	first := strings.Split(filepath.ToSlash(rel), "/")[0]
-	if first == "" {
+	first := strings.Split(origDir, "/")[0]
+	if first == "" || first == "." {
 		return "(root)"
 	}
 	return first
 }
 
-func parseControllerMethods(code, mask string, starts []int, bodyStart, bodyEnd int) []javaMethod {
-	depths := computeDepths(mask)
+func parseControllerMethods(code, mask string, starts, depths []int, bodyStart, bodyEnd int) []javaMethod {
 	var methods []javaMethod
 	var pending []javaAnnotation
 	i := bodyStart
@@ -1027,144 +976,138 @@ func isWordAt(mask string, idx int, word string) bool {
 	return idx == 0 || !isIdentByte(mask[idx-1])
 }
 
-func scanWorkspace(root string) scanResult {
-	start := time.Now()
-	result := scanResult{Entries: []Entry{}}
-	javaFiles, stamps, truncated, err := collectSourceFiles(root)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "扫描工作区失败:", err)
+// parseMetaDefsFromData 从单个源文件中提取 `@interface` 注解定义及其父注解，
+// 用于推导项目内的 Controller 组合元注解集合。
+func parseMetaDefsFromData(data []byte) map[string][]string {
+	if !bytes.Contains(data, []byte("@interface")) {
+		return nil
 	}
-	result.Files = stamps
-	result.Stats.JavaFiles = len(javaFiles)
-	result.Stats.Truncated = truncated
-	controllerAnnotations := buildControllerAnnotationSet(javaFiles)
-	modules := &moduleResolver{root: root, cache: map[string]string{}, pomCache: map[string]string{}}
-	classRe := regexp.MustCompile(`\bclass\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
-	for _, file := range javaFiles {
-		data, err := os.ReadFile(file)
-		if err != nil {
+	code, mask := scanJavaSource(data)
+	starts := lineStartsOf(code)
+	depths := computeDepths(mask)
+	parenDepths := computeParenDepths(mask)
+	var defs map[string][]string
+	for _, loc := range annotationDefRe.FindAllStringSubmatchIndex(mask, -1) {
+		name := mask[loc[2]:loc[3]]
+		start := prefixStart(mask, depths, parenDepths, loc[0])
+		for _, ann := range extractAnnotations(code, mask, start, loc[0], starts) {
+			if defs == nil {
+				defs = map[string][]string{}
+			}
+			defs[name] = append(defs[name], ann.Name)
+		}
+	}
+	return defs
+}
+
+// parseControllerFile 解析单个已通过预筛的源文件，产出其全部接口条目。
+// 解析与排序规则与原 scanWorkspace 内的循环完全一致。
+func parseControllerFile(relSlash, module string, data []byte, controllerAnnotations map[string]bool) []Entry {
+	code, mask := scanJavaSource(data)
+	starts := lineStartsOf(code)
+	depths := computeDepths(mask)
+	parenDepths := computeParenDepths(mask)
+	var entries []Entry
+	for _, loc := range classDeclRe.FindAllStringSubmatchIndex(mask, -1) {
+		classKw := loc[0]
+		if depths[classKw] != 0 {
 			continue
 		}
-		code := stripJavaComments(string(data))
-		mask := maskJavaLiterals(code)
-		starts := lineStartsOf(code)
-		depths := computeDepths(mask)
-		rel, rerr := filepath.Rel(root, file)
-		if rerr != nil {
+		className := mask[loc[2]:loc[3]]
+		prefixStartIdx := prefixStart(mask, depths, parenDepths, classKw)
+		prefix := mask[prefixStartIdx:classKw]
+		if abstractModRe.MatchString(prefix) {
 			continue
 		}
-		relSlash := filepath.ToSlash(rel)
-		for _, loc := range classRe.FindAllStringSubmatchIndex(mask, -1) {
-			classKw := loc[0]
-			if depths[classKw] != 0 {
-				continue
+		isController := false
+		classMapping := classMapping{Paths: []string{""}}
+		for _, ann := range extractAnnotations(code, mask, prefixStartIdx, classKw, starts) {
+			if controllerAnnotations[ann.Name] {
+				isController = true
 			}
-			className := mask[loc[2]:loc[3]]
-			prefixStartIdx := prefixStart(mask, depths, classKw)
-			prefix := mask[prefixStartIdx:classKw]
-			if regexp.MustCompile(`\babstract\b`).MatchString(prefix) {
-				continue
+			if ann.Name == "RequestMapping" {
+				paths, unresolved, raw, _ := parseMappingAnnotation(ann)
+				classMapping.HasMapping = true
+				classMapping.Paths = paths
+				classMapping.Unresolved = unresolved
+				classMapping.Raw = raw
 			}
-			isController := false
-			classMapping := classMapping{Paths: []string{""}}
-			for _, ann := range extractAnnotations(code, mask, prefixStartIdx, classKw, starts) {
-				if controllerAnnotations[ann.Name] {
-					isController = true
+		}
+		if !isController {
+			continue
+		}
+		openBrace := -1
+		for i := loc[1]; i < len(mask); i++ {
+			if mask[i] == ';' {
+				break
+			}
+			if mask[i] == '{' {
+				openBrace = i
+				break
+			}
+		}
+		if openBrace < 0 {
+			continue
+		}
+		closeBrace := matchBrace(mask, depths, openBrace)
+		if closeBrace <= openBrace {
+			continue
+		}
+		methods := parseControllerMethods(code, mask, starts, depths, openBrace+1, closeBrace)
+		for _, method := range methods {
+			var mappingAnns []javaAnnotation
+			for _, ann := range method.Annotations {
+				if isMappingAnnotation(ann.Name) {
+					mappingAnns = append(mappingAnns, ann)
 				}
-				if ann.Name == "RequestMapping" {
-					paths, unresolved, raw, _ := parseMappingAnnotation(ann)
-					classMapping.HasMapping = true
-					classMapping.Paths = paths
-					classMapping.Unresolved = unresolved
-					classMapping.Raw = raw
-				}
 			}
-			if !isController {
+			if len(mappingAnns) == 0 {
 				continue
 			}
-			openBrace := -1
-			for i := loc[1]; i < len(mask); i++ {
-				if mask[i] == ';' {
-					break
+			line := method.Line
+			value := fmt.Sprintf("%s:%d", relSlash, line)
+			controllerMethod := className + "#" + method.Name
+			for _, ann := range mappingAnns {
+				paths, unresolved, rawPath, httpMethods := parseMappingAnnotation(ann)
+				if len(httpMethods) == 0 {
+					httpMethods = []string{"ANY"}
 				}
-				if mask[i] == '{' {
-					openBrace = i
-					break
-				}
-			}
-			if openBrace < 0 {
-				continue
-			}
-			closeBrace := matchBrace(mask, depths, openBrace)
-			if closeBrace <= openBrace {
-				continue
-			}
-			module := modules.resolve(file)
-			methods := parseControllerMethods(code, mask, starts, openBrace+1, closeBrace)
-			for _, method := range methods {
-				var mappingAnns []javaAnnotation
-				for _, ann := range method.Annotations {
-					if isMappingAnnotation(ann.Name) {
-						mappingAnns = append(mappingAnns, ann)
+				if classMapping.Unresolved || unresolved {
+					raw := rawPath
+					if !unresolved && classMapping.Unresolved {
+						raw = classMapping.Raw + rawPath
 					}
-				}
-				if len(mappingAnns) == 0 {
+					if raw == "" {
+						raw = "常量/拼接路径"
+					}
+					for _, httpMethod := range httpMethods {
+						entries = append(entries, Entry{
+							Value:      value,
+							Method:     httpMethod,
+							Path:       raw,
+							Module:     module,
+							Controller: controllerMethod,
+							Unresolved: true,
+						})
+					}
 					continue
 				}
-				line := method.Line
-				value := fmt.Sprintf("%s:%d", relSlash, line)
-				controllerMethod := className + "#" + method.Name
-				for _, ann := range mappingAnns {
-					paths, unresolved, rawPath, httpMethods := parseMappingAnnotation(ann)
-					if len(httpMethods) == 0 {
-						httpMethods = []string{"ANY"}
-					}
-					if classMapping.Unresolved || unresolved {
-						raw := rawPath
-						if !unresolved && classMapping.Unresolved {
-							raw = classMapping.Raw + rawPath
-						}
-						if raw == "" {
-							raw = "常量/拼接路径"
-						}
+				for _, classPath := range classMapping.Paths {
+					for _, methodPath := range paths {
+						fullPath := joinApiPath(classPath, methodPath)
 						for _, httpMethod := range httpMethods {
-							result.Entries = append(result.Entries, Entry{
+							entries = append(entries, Entry{
 								Value:      value,
-								Label:      fmt.Sprintf("[路径未解析] %s %s · %s · %s · %s", httpMethod, raw, module, controllerMethod, value),
 								Method:     httpMethod,
-								Path:       raw,
+								Path:       fullPath,
 								Module:     module,
 								Controller: controllerMethod,
-								Unresolved: true,
 							})
-						}
-						continue
-					}
-					for _, classPath := range classMapping.Paths {
-						for _, methodPath := range paths {
-							fullPath := joinApiPath(classPath, methodPath)
-							for _, httpMethod := range httpMethods {
-								result.Entries = append(result.Entries, Entry{
-									Value:      value,
-									Label:      fmt.Sprintf("%s %s · %s · %s · %s", httpMethod, fullPath, module, controllerMethod, value),
-									Method:     httpMethod,
-									Path:       fullPath,
-									Module:     module,
-									Controller: controllerMethod,
-								})
-							}
 						}
 					}
 				}
 			}
 		}
 	}
-	result.Stats.Endpoints = len(result.Entries)
-	for _, entry := range result.Entries {
-		if entry.Unresolved {
-			result.Stats.Unresolved++
-		}
-	}
-	result.Stats.DurationMs = time.Since(start).Milliseconds()
-	return result
+	return entries
 }
