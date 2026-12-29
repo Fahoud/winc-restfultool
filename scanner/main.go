@@ -105,7 +105,35 @@ func loadCache(root string) (*cacheFile, error) {
 	if cache.Version != cacheVersion {
 		return nil, &cacheContentError{cause: fmt.Errorf("缓存版本 %d 与当前版本 %d 不符", cache.Version, cacheVersion)}
 	}
+	if err := validateCacheEntries(&cache); err != nil {
+		return nil, &cacheContentError{cause: err}
+	}
 	return &cache, nil
+}
+
+// validateCacheEntries 把工作区缓存视为不可信数据：逐条校验文件路径与定位值，
+// 任何非法条目都使整份缓存作废并触发重建，避免被伪造的缓存驱动越界定位或展示伪造内容。
+func validateCacheEntries(cache *cacheFile) error {
+	for fi := range cache.Files {
+		rec := &cache.Files[fi]
+		if _, err := validateEndpointRelPath(rec.Path); err != nil {
+			return fmt.Errorf("缓存文件路径无效: %w", err)
+		}
+		for ei := range rec.Entries {
+			entry := &rec.Entries[ei]
+			relPath, _, err := parseEndpoint(entry.Value)
+			if err != nil {
+				return fmt.Errorf("缓存条目定位值无效: %w", err)
+			}
+			if _, err := validateEndpointRelPath(relPath); err != nil {
+				return fmt.Errorf("缓存条目定位路径无效: %w", err)
+			}
+			if !validHTTPMethods[entry.Method] {
+				return fmt.Errorf("缓存条目 HTTP 方法无效: %q", entry.Method)
+			}
+		}
+	}
+	return nil
 }
 
 func writeCache(root string, cache *cacheFile) error {
@@ -555,8 +583,13 @@ func shouldTriggerCheck(root string) bool {
 	if json.Unmarshal(data, &st) != nil {
 		return true
 	}
+	now := time.Now()
 	last := time.Unix(0, st.LastCheckedAtUnixNano)
-	return time.Since(last) >= checkThrottle
+	if last.After(now) {
+		// 未来时间视为伪造或时钟异常，立即触发校验。
+		return true
+	}
+	return now.Sub(last) >= checkThrottle
 }
 
 func startBackgroundCheck(root string) {
@@ -817,6 +850,12 @@ var methodOrder = map[string]int{
 	"GET": 0, "POST": 1, "PUT": 2, "PATCH": 3, "DELETE": 4, "ANY": 5,
 }
 
+// validHTTPMethods 是缓存校验允许的 HTTP 方法集合，与扫描器产出保持一致。
+var validHTTPMethods = map[string]bool{
+	"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true,
+	"HEAD": true, "OPTIONS": true, "TRACE": true, "ANY": true,
+}
+
 func methodRank(method string) int {
 	if rank, ok := methodOrder[method]; ok {
 		return rank
@@ -947,13 +986,99 @@ func parseEndpoint(endpoint string) (relPath string, line int, err error) {
 	return relPath, line, nil
 }
 
+// validateEndpointRelPath 校验接口定位路径必须是工作区内的 .java 相对路径，
+// 拒绝绝对路径、盘符路径、.. 穿越等。返回 filepath.Clean 后的本地路径。
+func validateEndpointRelPath(relPath string) (string, error) {
+	rel := strings.TrimSpace(relPath)
+	if rel == "" {
+		return "", errors.New("接口路径为空")
+	}
+	cleaned := filepath.Clean(filepath.FromSlash(rel))
+	sep := string(filepath.Separator)
+	if cleaned == "." || cleaned == ".." || filepath.IsAbs(cleaned) ||
+		filepath.VolumeName(cleaned) != "" || strings.HasPrefix(cleaned, sep) {
+		return "", fmt.Errorf("接口路径必须是工作区内的相对路径：%q", relPath)
+	}
+	if strings.HasPrefix(cleaned, ".."+sep) {
+		return "", fmt.Errorf("接口路径越出工作区：%q", relPath)
+	}
+	if !strings.HasSuffix(strings.ToLower(cleaned), ".java") {
+		return "", fmt.Errorf("目标不是 Java 源文件：%q", relPath)
+	}
+	return cleaned, nil
+}
+
+// resolveEndpointPath 校验相对路径并拼出工作区内的绝对路径，同时再次确认
+// 路径确实位于根目录之下（防止不同平台的路径规范化差异绕过校验）。
+func resolveEndpointPath(root, relPath string) (abs string, cleaned string, err error) {
+	cleaned, err = validateEndpointRelPath(relPath)
+	if err != nil {
+		return "", "", err
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return "", "", err
+	}
+	rootAbs = filepath.Clean(rootAbs)
+	abs = filepath.Join(rootAbs, cleaned)
+	within, relErr := filepath.Rel(rootAbs, abs)
+	if relErr != nil || within == ".." || strings.HasPrefix(within, ".."+string(filepath.Separator)) {
+		return "", "", fmt.Errorf("接口路径越出工作区：%q", relPath)
+	}
+	return abs, cleaned, nil
+}
+
+// ensureResolvedWithinRoot 解析符号链接/联接点后再次确认目标仍在工作区内，
+// 防止工作区内的链接文件把定位引向工作区外的任意文件。
+func ensureResolvedWithinRoot(root, abs string) error {
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	rootResolved, err := filepath.EvalSymlinks(filepath.Clean(rootAbs))
+	if err != nil {
+		rootResolved = filepath.Clean(rootAbs)
+	}
+	targetResolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return fmt.Errorf("目标文件不存在：%s", abs)
+	}
+	rel, err := filepath.Rel(rootResolved, targetResolved)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("目标文件不在工作区内：%s", abs)
+	}
+	return nil
+}
+
 func buildWincURI(absSlash string, line int) string {
 	u := url.URL{
 		Scheme: "winc",
 		Host:   "file",
 		Path:   "/" + strings.TrimPrefix(absSlash, "/") + ":" + strconv.Itoa(line),
 	}
+	u.RawPath = escapeURIPath(u.Path)
 	return u.String()
+}
+
+// escapeURIPath 对 URI 路径做比 net/url 默认更严格的百分号编码：
+// 默认编码不会转义 &、;、'、(、) 等子分隔符，这里除字母数字与 -_.~/: 外全部编码，
+// 避免下游任何 shell 或命令行解析把文件名中的元字符当作语法解释。
+func escapeURIPath(p string) string {
+	const hex = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(p))
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~' || c == '/' || c == ':' {
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte('%')
+		b.WriteByte(hex[c>>4])
+		b.WriteByte(hex[c&0x0f])
+	}
+	return b.String()
 }
 
 func jumpTo(root, endpoint string) (string, error) {
@@ -961,15 +1086,22 @@ func jumpTo(root, endpoint string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	abs := filepath.Clean(filepath.Join(root, filepath.FromSlash(relPath)))
-	if _, err := os.Stat(abs); err != nil {
+	abs, cleaned, err := resolveEndpointPath(root, relPath)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(abs)
+	if err != nil || info.IsDir() {
 		return "", fmt.Errorf("目标文件不存在：%s", abs)
+	}
+	if err := ensureResolvedWithinRoot(root, abs); err != nil {
+		return "", err
 	}
 	uri := buildWincURI(filepath.ToSlash(abs), line)
 	if err := openURI(uri); err != nil {
 		return "", fmt.Errorf("调用 Winc 打开失败：%v\nURI：%s", err, uri)
 	}
-	return relPath, nil
+	return cleaned, nil
 }
 
 func locate(root, endpoint string) {
@@ -977,15 +1109,6 @@ func locate(root, endpoint string) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-}
-
-func openURI(uri string) error {
-	cmd := exec.Command("cmd.exe", "/c", "start", "", uri)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
 }
 
 func main() {

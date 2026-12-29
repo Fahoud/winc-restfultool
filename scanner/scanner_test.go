@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 // --- 测试用最小工作区 fixture ---
@@ -462,5 +463,135 @@ func TestScanJavaSourceEquivalence(t *testing.T) {
 		if strings.Count(code, "\n") != strings.Count(src, "\n") {
 			t.Fatalf("换行数必须保持不变: %q -> %q", src, code)
 		}
+	}
+}
+
+// --- 安全回归 ---
+
+func TestBuildWincURIEscapesShellMetaChars(t *testing.T) {
+	uri := buildWincURI("D:/proj/R&D/a&calc&/(x);'$.java", 12)
+	for _, ch := range []string{"&", ";", "(", ")", "'"} {
+		if strings.Contains(uri, ch) {
+			t.Fatalf("URI 不应保留原始 shell 元字符 %q: %s", ch, uri)
+		}
+	}
+	if !strings.HasPrefix(uri, "winc://file/") || !strings.HasSuffix(uri, ":12") {
+		t.Fatalf("URI 结构错误: %s", uri)
+	}
+	if strings.Contains(uri, "%3A") {
+		t.Fatalf("路径分隔与行号冒号不应被编码: %s", uri)
+	}
+	if !strings.Contains(uri, "R%26D") {
+		t.Fatalf("& 应编码为 %%26: %s", uri)
+	}
+	// 普通中文/空格路径仍应可读编码。
+	plain := buildWincURI("D:/proj/中文 目录/A.java", 3)
+	if !strings.HasSuffix(plain, ":3") || strings.Contains(plain, " ") {
+		t.Fatalf("中文/空格路径编码异常: %s", plain)
+	}
+}
+
+func TestEndpointPathConfinement(t *testing.T) {
+	root := t.TempDir()
+	valid := []string{"demo-user/src/main/java/demo/user/UserController.java", "A.JAVA"}
+	for _, rel := range valid {
+		if _, _, err := resolveEndpointPath(root, rel); err != nil {
+			t.Fatalf("合法相对路径被拒绝 %q: %v", rel, err)
+		}
+	}
+	bad := []string{
+		`..\..\Windows\win.ini`,
+		`..\evil.java`,
+		`a/../../b.java`,
+		`C:\evil.java`,
+		`\evil.java`,
+		`/etc/passwd`,
+		`evil.txt`,
+		`..`,
+		``,
+	}
+	for _, rel := range bad {
+		if _, _, err := resolveEndpointPath(root, rel); err == nil {
+			t.Fatalf("非法路径未被拒绝: %q", rel)
+		}
+	}
+	if _, err := jumpTo(root, `..\..\Windows\win.ini:1`); err == nil {
+		t.Fatal("jumpTo 不应接受越界路径")
+	}
+}
+
+func TestLoadCacheRejectsForgedEntries(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, root)
+	full1 := buildFull(t, root)
+	writeCacheFrom(t, root, full1)
+	if _, err := loadCache(root); err != nil {
+		t.Fatalf("扫描器自产缓存应通过校验: %v", err)
+	}
+
+	forge := func(mutate func(*cacheFile)) error {
+		c := *full1.Cache
+		c.Files = append([]fileRecord(nil), full1.Cache.Files...)
+		c.Files[0].Entries = append([]Entry(nil), full1.Cache.Files[0].Entries...)
+		mutate(&c)
+		data, _ := json.Marshal(&c)
+		if err := os.WriteFile(cachePath(root), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := loadCache(root)
+		return err
+	}
+
+	if err := forge(func(c *cacheFile) {
+		c.Files[0].Path = "../escape.java"
+	}); !isCacheContentError(err) {
+		t.Fatalf("越界文件路径应判为缓存内容错误: %v", err)
+	}
+	if err := forge(func(c *cacheFile) {
+		for fi := range c.Files {
+			if len(c.Files[fi].Entries) > 0 {
+				c.Files[fi].Entries[0].Value = `..\..\evil.java:1`
+				return
+			}
+		}
+		t.Fatal("fixture 缺少条目")
+	}); !isCacheContentError(err) {
+		t.Fatalf("越界定位值应判为缓存内容错误: %v", err)
+	}
+	if err := forge(func(c *cacheFile) {
+		for fi := range c.Files {
+			if len(c.Files[fi].Entries) > 0 {
+				c.Files[fi].Entries[0].Value = `a.txt:1`
+				return
+			}
+		}
+	}); !isCacheContentError(err) {
+		t.Fatalf("非 .java 定位值应判为缓存内容错误: %v", err)
+	}
+	if err := forge(func(c *cacheFile) {
+		for fi := range c.Files {
+			if len(c.Files[fi].Entries) > 0 {
+				c.Files[fi].Entries[0].Method = "GET & calc"
+				return
+			}
+		}
+	}); !isCacheContentError(err) {
+		t.Fatalf("非法 HTTP 方法应判为缓存内容错误: %v", err)
+	}
+}
+
+func TestShouldTriggerCheckRejectsFutureState(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, root)
+	if err := os.MkdirAll(cacheDir(root), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	state := refreshState{LastCheckedAtUnixNano: time.Now().Add(time.Hour).UnixNano()}
+	data, _ := json.Marshal(state)
+	if err := os.WriteFile(statePath(root), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !shouldTriggerCheck(root) {
+		t.Fatal("未来时间戳应视为陈旧并触发校验")
 	}
 }

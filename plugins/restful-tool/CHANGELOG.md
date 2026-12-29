@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1 - 2026-12-29
+
+- Security: removed the `cmd.exe /c start` shell path when opening `winc://` URIs; on Windows the scanner now calls `ShellExecuteW` directly, and `winc://` paths use full percent-encoding, so `&` and other shell metacharacters in workspace paths can no longer inject commands.
+- Security: `locate` now rejects absolute paths, drive-qualified paths, non-`.java` targets and `..` traversal, and re-checks symlink/junction resolution so the target file must stay inside the workspace.
+- Hardened cache trust: every cached file path and endpoint value is validated on load (relative `.java` path, positive line number, HTTP method whitelist); forged or corrupt caches are discarded and rebuilt, and future `refresh.state` timestamps no longer suppress background checks.
+- Added security regression tests for URI escaping, path confinement, forged cache rejection and future-timestamp refresh; rebuilt `bin/windows/restful-tool.exe`.
+
 ## 0.3.0 - 2026-12-28
 
 - Rebuilt the index pipeline for large workspaces (measured on a 4,731-file Maven project): full rebuild about 1.0–1.4 s (was 3.3–15.2 s), cold-start picker ready in about 1.2–1.4 s, and cached queries return in well under a second (was up to several seconds, sometimes hitting the 10 s picker timeout).
