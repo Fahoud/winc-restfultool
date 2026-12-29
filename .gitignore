@@ -1,4 +1,4 @@
 .temp/
 .winc/
 *wayfinder/
-plugins/restful-tool/bin/**/*.exe
+spec/

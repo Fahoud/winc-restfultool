@@ -1,0 +1,73 @@
+name: Build Windows scanner
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "scanner/**"
+      - ".github/workflows/build-windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-windows-scanner
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: scanner
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: scanner/go.mod
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build Windows exe
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          New-Item -ItemType Directory -Force -Path ../plugins/restful-tool/bin/windows | Out-Null
+          go build -trimpath -ldflags "-s -w" -o ../plugins/restful-tool/bin/windows/restful-tool.exe .
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: restful-tool-windows-${{ github.run_id }}
+          path: plugins/restful-tool/bin/windows/restful-tool.exe
+          if-no-files-found: error
+
+      - name: Commit built exe to main
+        working-directory: .
+        shell: pwsh
+        env:
+          EXE_PATH: plugins/restful-tool/bin/windows/restful-tool.exe
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $hash = (Get-FileHash $env:EXE_PATH -Algorithm SHA256).Hash.ToLower()
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f $env:EXE_PATH
+          $changes = git diff --cached --name-only
+          if (-not $changes) {
+            Write-Host "Binary unchanged; nothing to commit"
+            exit 0
+          }
+          git commit -m "chore(build): rebuild windows scanner exe [skip ci]" -m "source: $env:GITHUB_SHA`nrun: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID`nsha256: $hash"
+          git pull --rebase origin main
+          git push origin HEAD:main
+          Write-Host "::notice::Committed $env:EXE_PATH (sha256 $hash)"
