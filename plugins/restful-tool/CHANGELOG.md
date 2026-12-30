@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.2 - 2026-12-30
+
+- Replaced the lock-file sentinel with an OS file lock (`LockFileEx` on Windows, `flock` elsewhere): the lock is released by the kernel as soon as the holding process exits or is killed, so a crashed or closed process no longer leaves a stale lock that blocked queries for 60 seconds, and long first-time index builds can no longer be taken over as "stale" by concurrent processes.
+- The lock file is never deleted and no longer decides mutual exclusion, removing the stale-takeover race and cross-owner lock deletion; the cache is written and `refresh.state` is updated before the lock is released.
+- Queued background `check` runs wait up to 2 s for the lock and skip when another process has already finished a check in the meantime, so repeated provider calls during a long build no longer pile up redundant rebuilds; the state file is marked as checked when a build starts.
+- Orphaned `*.tmp` files left by interrupted writes are cleaned up by the next lock holder, and real lock or cache errors are reported as such instead of being disguised as "another build in progress".
+- Added unit tests for the queued-check skip rules, start-of-build state marking, and lock error propagation.
+
 ## 0.3.1 - 2026-12-29
 
 - Security: removed the `cmd.exe /c start` shell path when opening `winc://` URIs; on Windows the scanner now calls `ShellExecuteW` directly, and `winc://` paths use full percent-encoding, so `&` and other shell metacharacters in workspace paths can no longer inject commands.

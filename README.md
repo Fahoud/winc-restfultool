@@ -6,8 +6,9 @@ The plugin lives in [`plugins/restful-tool`](plugins/restful-tool), following th
 
 ## Repository layout
 
-- `plugins/restful-tool/` — the Winc plugin: `plugin.json`, locales, icon, prebuilt scanner executable, documentation, changelog and license.
-- `scanner/` — Go source of the bundled scanner executable.
+- `plugins/restful-tool/` — the Winc plugin: `plugin.json`, locales, icon, scanner executable, documentation, changelog and license.
+- `scanner/` — Go source and tests of the scanner executable.
+- `.github/workflows/build-windows.yml` — CI that tests and builds the Windows scanner executable and publishes it back to `main`.
 
 ## Install
 
@@ -16,7 +17,7 @@ The plugin lives in [`plugins/restful-tool`](plugins/restful-tool), following th
 
 ## Build
 
-Build the bundled Windows executable (Go 1.21+) from the repository root:
+Build the Windows executable (Go 1.21+) locally from the repository root:
 
 ```powershell
 cd scanner
@@ -24,11 +25,22 @@ $env:CGO_ENABLED = "0"
 go build -trimpath -ldflags "-s -w" -o ../plugins/restful-tool/bin/windows/restful-tool.exe .
 ```
 
+Run the scanner unit tests:
+
+```powershell
+cd scanner
+go test ./...
+```
+
 Check the plugin with a Winc build that supports `contributes.pickerProviders`:
 
 ```powershell
 winc plugin check plugins/restful-tool
 ```
+
+### Continuous integration
+
+Pushing changes under `scanner/` (or the workflow file) to `main`, or running the workflow manually, triggers `.github/workflows/build-windows.yml`. The workflow runs `go test ./...`, builds `bin/windows/restful-tool.exe` for Windows amd64 with `CGO_ENABLED=0`, uploads it as an artifact named `restful-tool-windows-<run_id>`, and commits the rebuilt executable back to `main` with a commit message recording the source commit, workflow run link and SHA-256 (the commit carries `[skip ci]` to avoid a rebuild loop).
 
 ## License
 
