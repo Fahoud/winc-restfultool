@@ -556,22 +556,33 @@ func loadOrBuildEntries(root string, allowBackground bool) ([]Entry, error) {
 	defer cancel()
 	lock, lockErr := acquireLock(root, 0)
 	if lockErr != nil {
-		startBackgroundCheck(root)
+		if errors.Is(lockErr, errLockBusy) && shouldTriggerCheck(root) {
+			startBackgroundCheck(root)
+		}
 		return []Entry{}, lockErr
 	}
+	// 持锁后立即写入本次校验时间，既能在长耗时冷启动期间抑制其他 provider
+	// 反复派生后台 check，也让随后启动的 check 不会被误判为重复校验。
+	updateState(root, nil)
+	cleanupTempFiles(root)
 	res, buildErr := buildIndex(ctx, root, nil, true)
-	releaseLock(lock)
-	if buildErr == nil {
-		res.Cache.Stats.DurationMs = res.Duration.Milliseconds()
-		if werr := writeCache(root, res.Cache); werr != nil {
-			return res.Entries, werr
-		}
-		updateState(root, nil)
-		return res.Entries, nil
+	if buildErr != nil {
+		updateState(root, buildErr)
+		// 先释放锁再拉起后台，后台进程才能立即接手。
+		releaseLock(lock)
+		fmt.Fprintln(os.Stderr, "冷启动索引构建未完成，已转后台:", buildErr)
+		startBackgroundCheck(root)
+		return []Entry{}, nil
 	}
-	fmt.Fprintln(os.Stderr, "冷启动索引构建未完成，已转后台:", buildErr)
-	startBackgroundCheck(root)
-	return []Entry{}, nil
+	res.Cache.Stats.DurationMs = res.Duration.Milliseconds()
+	if werr := writeCache(root, res.Cache); werr != nil {
+		updateState(root, werr)
+		releaseLock(lock)
+		return res.Entries, werr
+	}
+	updateState(root, nil)
+	releaseLock(lock)
+	return res.Entries, nil
 }
 
 func shouldTriggerCheck(root string) bool {
@@ -649,12 +660,44 @@ func isCacheContentError(err error) bool {
 	return errors.As(err, &content)
 }
 
-func rebuildCache(root string, full bool, lockWait time.Duration) (*scanResult, error) {
+// shouldSkipCheckSince 判断是否有其他进程在 since 之后已经完成过一次校验。
+// 调用方必须在持有构建锁时调用，用于避免多个排队等待的 check 依次重复构建。
+// 未来时间戳（伪造或时钟回绕）不视为已完成校验。
+func shouldSkipCheckSince(root string, since time.Time) bool {
+	if since.IsZero() {
+		return false
+	}
+	data, err := os.ReadFile(statePath(root))
+	if err != nil {
+		return false
+	}
+	var st refreshState
+	if json.Unmarshal(data, &st) != nil {
+		return false
+	}
+	last := time.Unix(0, st.LastCheckedAtUnixNano)
+	if last.Before(since) || last.After(time.Now()) {
+		return false
+	}
+	return true
+}
+
+func rebuildCache(root string, full bool, lockWait time.Duration, skipIfCheckedSince time.Time) (*scanResult, error) {
 	lock, err := acquireLock(root, lockWait)
 	if err != nil {
-		return nil, errLockBusy
+		if !errors.Is(err, errLockBusy) {
+			// 权限、只读目录等真实错误也要落盘，避免后台或下一次校验无迹可查。
+			updateState(root, err)
+		}
+		return nil, err
 	}
 	defer releaseLock(lock)
+	if shouldSkipCheckSince(root, skipIfCheckedSince) {
+		return nil, errCheckFresh
+	}
+	// 拿到锁即标记校验开始：长耗时构建期间其他 provider 不必再派生后台 check。
+	updateState(root, nil)
+	cleanupTempFiles(root)
 	var old *cacheFile
 	if !full {
 		old, _ = loadCacheWithRetry(root)
@@ -681,13 +724,17 @@ func rebuildCache(root string, full bool, lockWait time.Duration) (*scanResult, 
 // errLockBusy 表示已有另一个进程在构建索引。
 var errLockBusy = errors.New("另一个索引构建正在进行")
 
+// errCheckFresh 表示排队等待期间已有其他进程完成校验，本次无需重复构建。
+var errCheckFresh = errors.New("索引已由其他进程完成校验")
+
 func refresh(root string) {
-	res, err := rebuildCache(root, true, 5*time.Second)
+	res, err := rebuildCache(root, true, 5*time.Second, time.Time{})
 	if err != nil {
-		if err == errLockBusy {
+		if errors.Is(err, errLockBusy) {
 			fmt.Fprintln(os.Stderr, "后台索引校验进行中，请稍后重试。")
+		} else {
+			fmt.Fprintln(os.Stderr, "刷新失败:", err)
 		}
-		fmt.Fprintln(os.Stderr, "刷新失败:", err)
 		os.Exit(1)
 	}
 	stats := res.Cache.Stats
@@ -697,9 +744,11 @@ func refresh(root string) {
 }
 
 func check(root string) {
-	res, err := rebuildCache(root, false, 0)
-	if err == errLockBusy {
-		// 已有校验在跑，本次直接退出。
+	// 短暂等待：冷启动前台 5 秒预算刚结束释放锁时，后台可立即接手。
+	startedAt := time.Now()
+	res, err := rebuildCache(root, false, 2*time.Second, startedAt)
+	if errors.Is(err, errLockBusy) || errors.Is(err, errCheckFresh) {
+		// 已有校验在跑，或排队期间其他进程已完成校验，本次直接退出。
 		return
 	}
 	if err != nil {
@@ -938,9 +987,7 @@ func filterEntries(entries []Entry, keyword string) []Entry {
 
 func discover(root, keyword string) {
 	entries, cacheErr := loadOrBuildEntries(root, false)
-	if cacheErr != nil {
-		fmt.Fprintln(os.Stderr, "缓存写入失败（仍返回结果）:", cacheErr)
-	}
+	reportLoadError(cacheErr)
 	for _, entry := range filterEntries(entries, keyword) {
 		fmt.Printf("%s\t%s\n", entry.Value, truncateRunes(discoverLabel(entry), maxLabelRunes))
 	}
@@ -956,15 +1003,25 @@ func discoverLabel(e Entry) string {
 	return sanitizeField(text)
 }
 
+// reportLoadError 统一输出缓存读取/构建阶段的错误；真实错误不再伪装成“构建进行中”。
+func reportLoadError(err error) {
+	if err == nil {
+		return
+	}
+	if errors.Is(err, errLockBusy) {
+		fmt.Fprintln(os.Stderr, "另一个索引构建正在进行，本次返回空列表。")
+		return
+	}
+	fmt.Fprintln(os.Stderr, "索引构建或缓存写入异常:", err)
+}
+
 func sanitizeField(text string) string {
 	return strings.NewReplacer("\t", " ", "\r", " ", "\n", " ").Replace(text)
 }
 
 func provider(root, keyword string) {
 	entries, cacheErr := loadOrBuildEntries(root, true)
-	if cacheErr != nil {
-		fmt.Fprintln(os.Stderr, "缓存写入失败（仍返回结果）:", cacheErr)
-	}
+	reportLoadError(cacheErr)
 	for _, entry := range filterEntries(entries, keyword) {
 		fmt.Printf("%s\t%s\t%s\n", sanitizeField(entry.Value), entryLabel(entry), entryDetail(entry))
 	}

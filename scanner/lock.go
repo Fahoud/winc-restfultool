@@ -8,11 +8,12 @@ import (
 )
 
 type lockHandle struct {
-	path string
+	file *os.File
 }
 
-// acquireLock 用独占创建建立跨进程互斥锁；wait>0 时轮询等待最多 wait。
-// 超过 60 秒未释放的锁视为陈旧并抢占一次。
+// acquireLock 用操作系统文件锁（Windows LockFileEx / Unix flock）建立跨进程互斥：
+// 锁随进程句柄存在，持有者崩溃或被强杀时内核立即回收，不存在陈旧锁与抢占。
+// 超过 wait 未拿到锁返回 errLockBusy；wait<=0 时只尝试一次。
 func acquireLock(root string, wait time.Duration) (*lockHandle, error) {
 	dir := cacheDir(root)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -21,30 +22,46 @@ func acquireLock(root string, wait time.Duration) (*lockHandle, error) {
 	p := filepath.Join(dir, "refresh.lock")
 	deadline := time.Now().Add(wait)
 	for {
-		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-		if err == nil {
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o644)
+		if err != nil {
+			return nil, err
+		}
+		ok, lerr := tryLockFile(f)
+		if lerr != nil {
+			f.Close()
+			return nil, lerr
+		}
+		if ok {
+			// 锁文件内容仅用于排查“谁在构建”，不参与互斥判定。
+			_ = f.Truncate(0)
+			_, _ = f.Seek(0, 0)
 			_ = json.NewEncoder(f).Encode(map[string]any{
 				"pid":     os.Getpid(),
 				"created": time.Now().Format(time.RFC3339),
 			})
-			_ = f.Close()
-			return &lockHandle{path: p}, nil
+			return &lockHandle{file: f}, nil
 		}
-		info, statErr := os.Stat(p)
-		if statErr == nil && time.Since(info.ModTime()) > 60*time.Second {
-			_ = os.Remove(p)
-			continue
-		}
+		f.Close()
 		if time.Now().After(deadline) {
-			return nil, os.ErrExist
+			return nil, errLockBusy
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 }
 
 func releaseLock(h *lockHandle) {
-	if h != nil {
-		_ = os.Remove(h.path)
+	if h == nil || h.file == nil {
+		return
+	}
+	unlockFile(h.file)
+	_ = h.file.Close()
+}
+
+// cleanupTempFiles 在持锁状态下清理上次异常退出残留的临时文件。
+func cleanupTempFiles(root string) {
+	matches, _ := filepath.Glob(filepath.Join(cacheDir(root), "*.tmp"))
+	for _, m := range matches {
+		_ = os.Remove(m)
 	}
 }
 
